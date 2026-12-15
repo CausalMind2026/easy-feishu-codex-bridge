@@ -42,6 +42,7 @@ class WorkerTests(unittest.TestCase):
             {
                 "CODEX_FEISHU_MESSAGE_ID": "om_1",
                 "CODEX_FEISHU_EVENT_ID": "evt_1",
+                "CODEX_FEISHU_CHAT_TYPE": "group",
             },
         ), mock.patch(
             "worker.reply_to_message"
@@ -55,6 +56,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(worker.handle_codex_hook(), 0)
 
         reply.assert_called_once()
+        self.assertTrue(reply.call_args.kwargs["in_thread"])
         message_id, audit_text, idempotency_key = reply.call_args.args
         self.assertEqual(message_id, "om_1")
         self.assertIn("已获准并执行", audit_text)
@@ -307,7 +309,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(remember.call_args_list, [
             mock.call(event, "thread-123"), mock.call(event, "thread-123", reply_id="om_answer")
         ])
-        reply.assert_called_once_with("om_1", "完成", "om_1:done")
+        reply.assert_called_once_with("om_1", "完成", "om_1:done", in_thread=True)
         remove_reaction.assert_called_once_with("om_1", "reaction-123", "evt_1")
 
     def test_reply_uses_exact_session_after_restart_or_timeout(self):
@@ -365,12 +367,23 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(worker.reply_to_message("om_in", "检查完成", "om_in:done"), "om_sent")
                 self.assertEqual(send.call_args.kwargs["input"], "检查完成")
 
+    def test_ping_threads_only_group_replies(self):
+        for chat_type in ("group", "p2p"):
+            result = subprocess.CompletedProcess([], 0, '{"message_id":"om_sent"}', "")
+            with self.subTest(chat_type=chat_type), mock.patch("worker.subprocess.run", return_value=result) as send:
+                worker.process_message({"message_id": "om_in", "chat_type": chat_type}, "ping")
+                args = send.call_args.args[0]
+                self.assertEqual("--reply-in-thread" in args, chat_type == "group")
+                self.assertEqual(args[args.index("--message-id") + 1], "om_in")
+                self.assertEqual(args[args.index("--idempotency-key") + 1], "om_in:pong")
+
     def test_group_round_trip_with_log_image_and_quoted_reply(self):
         prompts = []
         replies = []
         png = b"\x89PNG\r\n\x1a\n" + b"mock-image"
         def cli(cmd, **kw):
             if cmd[0] == "codex":
+                self.assertEqual(kw["env"]["CODEX_FEISHU_CHAT_TYPE"], "group")
                 prompts.append((cmd, kw["input"]))
                 thread = cmd[-2] if "resume" in cmd else "thread-" + str(len(prompts))
                 out = "\n".join([json.dumps({"type": "thread.started", "thread_id": thread}),
@@ -380,6 +393,7 @@ class WorkerTests(unittest.TestCase):
                 path.write_bytes(png if path.name == "file_picture" else ("HEAD" + "x"*20000 + "TAIL").encode("utf-16"))
                 out = "{}"
             elif "+messages-reply" in cmd:
+                self.assertIn("--reply-in-thread", cmd)
                 replies.append(kw["input"])
                 out = json.dumps({"data": {"message_id": "om_bot" + str(len(replies))}})
             else:

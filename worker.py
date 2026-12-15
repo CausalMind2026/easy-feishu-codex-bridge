@@ -90,7 +90,7 @@ def trim_reply(text):
     return text[:MAX_REPLY_CHARS] + "\n\n[已截断，完整输出在服务器 Codex 日志里。]"
 
 
-def reply_to_message(message_id, text, idempotency_key):
+def reply_to_message(message_id, text, idempotency_key, *, in_thread=False):
     cmd = [
         "lark-cli",
         "im",
@@ -105,6 +105,8 @@ def reply_to_message(message_id, text, idempotency_key):
         idempotency_key,
         "--json",
     ]
+    if in_thread:
+        cmd.append("--reply-in-thread")
     result = subprocess.run(cmd, input=trim_reply(text), text=True, capture_output=True, timeout=60)
     if result.returncode != 0:
         log(f"reply failed rc={result.returncode} stderr={result.stderr.strip()}")
@@ -219,7 +221,10 @@ def handle_codex_hook():
         f"{event_id}:{digest}".encode("utf-8")
     ).hexdigest()[:32]
     with redirect_stdout(sys.stderr):
-        reply_to_message(message_id, audit_text, idempotency_key)
+        reply_to_message(
+            message_id, audit_text, idempotency_key,
+            in_thread=os.environ.get("CODEX_FEISHU_CHAT_TYPE") == "group",
+        )
     return 0
 
 
@@ -716,6 +721,7 @@ def run_codex(user_text, event, attachments=None, resource_errors=None, session_
     ]
     cmd = build_codex_command("-", session_id=session_id, image_paths=image_paths)
     codex_env = os.environ.copy()
+    codex_env["CODEX_FEISHU_CHAT_TYPE"] = event.get("chat_type") or ""
     codex_env["CODEX_FEISHU_MESSAGE_ID"] = str(
         event.get("message_id") or event.get("id") or ""
     )
@@ -771,8 +777,14 @@ def quoted_upload(event, mid):
 
 def process_message(event, content):
     message_id = event.get("message_id") or event.get("id")
+
+    def reply(text, stage):
+        return reply_to_message(
+            message_id, text, f"{message_id}:{stage}", in_thread=event.get("chat_type") == "group"
+        )
+
     if content.lower() in {"ping", "/ping"}:
-        reply_to_message(message_id, "pong", f"{message_id}:pong")
+        reply("pong", "pong")
         return
 
     quote = event.get("reply_to") or event.get("root_id")
@@ -784,8 +796,8 @@ def process_message(event, content):
     if quote and not active_thread_id:
         upload = quoted_upload(event, quote)
         if not upload and not fresh and SESSION_WINDOW_SECONDS > 0:
-            reply_to_message(message_id, "找不到这条引用对应的会话或附件。请引用对应的机器人回复，或用「新任务」带上背景重新发送。",
-                             f"{message_id}:unknown-quote")
+            reply("找不到这条引用对应的会话或附件。请引用对应的机器人回复，或用「新任务」带上背景重新发送。",
+                  "unknown-quote")
             return
 
     attachments, resource_errors = download_message_resources(event)
@@ -794,11 +806,7 @@ def process_message(event, content):
         attachments.extend(extra)
         resource_errors.extend(errors)
     if not content and not attachments and not resource_errors:
-        reply_to_message(
-            message_id,
-            "我收到了消息，但内容为空或暂不支持这种消息类型。",
-            f"{message_id}:empty",
-        )
+        reply("我收到了消息，但内容为空或暂不支持这种消息类型。", "empty")
         return
 
     thread_id = None
@@ -834,7 +842,7 @@ def process_message(event, content):
         answer = f"Codex 执行异常：{exc}"
     if thread_id:
         remember_session(event, thread_id)
-    reply_id = reply_to_message(message_id, answer, f"{message_id}:done")
+    reply_id = reply(answer, "done")
     if thread_id and reply_id:
         remember_session(event, thread_id, reply_id=reply_id)
 

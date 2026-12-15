@@ -64,6 +64,8 @@ Senders in `ALLOWED_SENDER_IDS` can use the bot in direct messages (`p2p`) or me
 
 The worker filters out messages from the bot itself to avoid reply loops. It deduplicates messages by their Lark `message_id`.
 
+In groups, the bot posts results, errors, and approval notices in the original message’s thread. Direct messages still get inline replies. For group chats, check that `lark-cli im +messages-reply --help` lists `--reply-in-thread`.
+
 Set up group mentions in the Lark/Feishu developer console.
 
 1. Grant the `im:message.group_at_msg:readonly` permission.

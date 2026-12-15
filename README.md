@@ -69,6 +69,8 @@ worker 默认接受：
 
 机器人自己的消息会被忽略，避免回复循环。消息使用飞书 `message_id` 去重，不依赖可能重复变化的 `event_id`。
 
+群聊中的任务结果、错误提示和审批通知都在原消息的话题里回复，私聊仍直接回复。群聊需要支持 `--reply-in-thread` 的 `lark-cli` 版本，可用 `lark-cli im +messages-reply --help` 检查。
+
 群聊事件需要在飞书开放平台完成以下配置：
 
 1. 开通 `im:message.group_at_msg:readonly`。
