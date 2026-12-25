@@ -253,6 +253,7 @@ class WorkerTests(unittest.TestCase):
         )
         self.assertEqual(worker.parse_codex_jsonl(output), ("final", "thread-123"))
 
+    @mock.patch.object(worker, "SESSION_MODE", "legacy")
     def test_session_window_is_rolling_and_persisted(self):
         event = {"chat_type": "p2p", "chat_id": "oc_chat", "sender_id": "ou_user"}
         with mock.patch.object(worker, "SESSION_WINDOW_SECONDS", 3600), mock.patch(
@@ -307,11 +308,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(run_codex.call_args.args[0], "继续总结")
         self.assertEqual(run_codex.call_args.kwargs["session_id"], "thread-123")
         self.assertEqual(remember.call_args_list, [
-            mock.call(event, "thread-123"), mock.call(event, "thread-123", reply_id="om_answer")
+            mock.call(event, "thread-123", attachments=[]), mock.call(event, "thread-123", reply_id="om_answer")
         ])
         reply.assert_called_once_with("om_1", "完成", "om_1:done", in_thread=True)
         remove_reaction.assert_called_once_with("om_1", "reaction-123", "evt_1")
 
+    @mock.patch.object(worker, "SESSION_MODE", "legacy")
     def test_reply_uses_exact_session_after_restart_or_timeout(self):
         user = {"chat_type": "group", "chat_id": "oc_a", "sender_id": "ou_a"}
         with mock.patch("worker.persist_session_state"):
@@ -348,6 +350,7 @@ class WorkerTests(unittest.TestCase):
             else:
                 self.assertIsNone(found)
 
+    @mock.patch.object(worker, "SESSION_MODE", "legacy")
     def test_missing_quoted_session_prompts_user_without_replaying_task(self):
         event = {"chat_type": "p2p", "chat_id": "oc_a", "sender_id": "ou_a", "message_id": "om_first"}
         with mock.patch("worker.persist_session_state"), mock.patch("worker.reply_to_message") as reply, \
@@ -367,13 +370,13 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(worker.reply_to_message("om_in", "检查完成", "om_in:done"), "om_sent")
                 self.assertEqual(send.call_args.kwargs["input"], "检查完成")
 
-    def test_ping_threads_only_group_replies(self):
+    def test_ping_threads_group_and_direct_replies(self):
         for chat_type in ("group", "p2p"):
             result = subprocess.CompletedProcess([], 0, '{"message_id":"om_sent"}', "")
             with self.subTest(chat_type=chat_type), mock.patch("worker.subprocess.run", return_value=result) as send:
                 worker.process_message({"message_id": "om_in", "chat_type": chat_type}, "ping")
                 args = send.call_args.args[0]
-                self.assertEqual("--reply-in-thread" in args, chat_type == "group")
+                self.assertIn("--reply-in-thread", args)
                 self.assertEqual(args[args.index("--message-id") + 1], "om_in")
                 self.assertEqual(args[args.index("--idempotency-key") + 1], "om_in:pong")
 
@@ -408,7 +411,7 @@ class WorkerTests(unittest.TestCase):
             worker.handle_event(dict(base, message_id="om_first", message_type="post",
                                 content='@Bot 检查 <file key="file_picture"/> <file key="file_trace"/>'))
             worker.handle_event(dict(base, message_id="om_second", content="@Bot 新任务：检查另一台机器"))
-            worker.handle_event(dict(base, message_id="om_third", reply_to="om_bot1", content="@Bot 刚才的错误呢？"))
+            worker.handle_event(dict(base, message_id="om_third", thread_id="omt_a", root_id="om_bot1", mentions=[], content="刚才的错误呢？"))
         self.assertEqual(replies, ["完成"] * 3)
         args, prompt = prompts[0]
         self.assertEqual(args[-1], "-")
@@ -419,6 +422,121 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("resume", prompts[1][0])
         self.assertEqual(prompts[2][0][-2], "thread-1")
         self.assertIn("resume", prompts[2][0])
+
+    def test_topic_binding_survives_restart_but_flat_quotes_are_fresh(self):
+        user = dict(chat_type="group", chat_id="oc_a", sender_id="ou_a")
+        with mock.patch("worker.persist_session_state"):
+            worker.remember_session(dict(user, message_id="om_first"), "a", reply_id="om_answer")
+            worker.remember_session(dict(user, message_id="om_other"), "b")
+            topic = dict(user, thread_id="omt_A", root_id="om_answer")
+            self.assertEqual(worker.active_session_id(topic), "a")
+            worker.remember_session(topic, "a")
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            worker.write_session_state(worker.session_state, state)
+            worker.session_state = worker.read_session_state(state)
+        self.assertEqual(worker.active_session_id(dict(user, thread_id="omt_A")), "a")
+        for event in (user, dict(user, reply_to="om_answer", root_id="om_first"),
+                      dict(topic, sender_id="ou_other"), dict(topic, chat_id="oc_other"),
+                      dict(topic, thread_id="omt_different")):
+            self.assertIsNone(worker.active_session_id(event))
+        with mock.patch("worker.SESSION_WINDOW_SECONDS", 0):
+            self.assertIsNone(worker.active_session_id(topic))
+
+    def test_group_first_mention_and_allowlists_apply_before_followups(self):
+        base = dict(chat_type="group", sender_type="user", chat_id="oc_a", sender_id="ou_a",
+                    message_type="text", content="continue", root_id="om_first", thread_id="omt_A")
+        with mock.patch("worker.ALLOWED_GROUP_IDS", {"oc_a"}), mock.patch("worker.BOT_OPEN_ID", "ou_bot"), \
+             mock.patch("worker.ALLOWED_SENDER_IDS", {"ou_a", "ou_b"}), mock.patch("worker.persist_session_state"), \
+             mock.patch("worker.add_working_reaction"), mock.patch("worker.remove_working_reaction"), \
+             mock.patch("worker.process_message") as process:
+            worker.handle_event(dict(base, message_id="om_unbound"))
+            worker.remember_session(dict(base, message_id="om_first"), "abc")
+            worker.handle_event(dict(base, message_id="om_other", sender_id="ou_b"))
+            worker.handle_event(dict(base, message_id="om_disallowed", chat_id="oc_b", mentions=[{"id":"ou_bot"}]))
+            worker.handle_event(dict(base, message_id="om_flat", thread_id=None))
+            process.assert_not_called()
+            worker.handle_event(dict(base, message_id="om_follow"))
+            process.assert_called_once()
+
+    def test_flat_quote_text_and_image_are_reference_only(self):
+        event = dict(chat_type="p2p", chat_id="oc_chat", sender_id="ou_owner", message_id="om_next",
+                     reply_to="om_old", root_id="om_old")
+        body = {"content": [[{"tag": "text", "text": "quoted material"},
+                             {"tag": "img", "image_key": "img_old"}]]}
+        post = {"message_id": "om_old", "msg_type": "post", "chat_id": event["chat_id"],
+                "sender": {"sender_type": "user", "id": event["sender_id"]},
+                "body": {"content": json.dumps(body)}}
+        response = json.dumps({"data": {"items": [post]}})
+        with mock.patch("worker.persist_session_state"), mock.patch("worker.reply_to_message", return_value="om_ok"), \
+             mock.patch("worker.subprocess.run", return_value=subprocess.CompletedProcess([], 0, response, "")), \
+             mock.patch("worker.download_message_resources", return_value=([], [])) as download, \
+             mock.patch("worker.run_codex", return_value=("ok", "new")) as run:
+            worker.remember_session(dict(event, message_id="om_old"), "old")
+            worker.process_message(event, "explain")
+            self.assertIsNone(run.call_args.kwargs["session_id"])
+            self.assertEqual(run.call_args.args[1]["quote_text"], "quoted material")
+            self.assertEqual(download.call_args.args[0]["content"], "img_old")
+
+    def test_feishu_document_uses_bot_only_and_deduplicates_links(self):
+        url = "https://example.feishu.cn/docx/Example"
+        content = json.dumps({"data": {"document": {"content": "first" + "x"*20000 + "last"}}})
+        with mock.patch("worker.subprocess.run", return_value=subprocess.CompletedProcess([], 0, content, "")) as cli:
+            prompt = worker.build_prompt(url + "#block " + url + " https://example.invalid/docx/skip", {}, [], [])
+            cli.assert_called_once()
+            args = cli.call_args.args[0]
+            self.assertEqual(args[args.index("--as")+1], "bot")
+            self.assertEqual(args[args.index("--doc")+1], url)
+            self.assertIn("first", prompt)
+            self.assertIn("last", prompt)
+            self.assertIn("中段省略", prompt)
+        with mock.patch("worker.subprocess.run", side_effect=subprocess.CalledProcessError(1, [])) as cli:
+            self.assertIn("无法读取", worker.build_prompt(url, {}, [], []))
+            cli.assert_called_once()
+
+    def test_uploads_accumulate_in_one_session_without_crossing_topics(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("worker.CODEX_WORKDIR", tmp), \
+             mock.patch("worker.persist_session_state"), mock.patch("worker.subprocess.run") as run:
+            event = dict(chat_type="group", chat_id="oc_a", sender_id="ou_a", thread_id="omt_A")
+            for i in range(3):
+                directory = Path(tmp)/"lark-im-resources"/f"om_{i}"
+                directory.mkdir(parents=True)
+                attachments = []
+                for j in range(2):
+                    path = directory / f"img_{i}_{j}.png"
+                    path.write_bytes(b"image")
+                    attachments.append({"path": str(path), "type": "image"})
+                worker.remember_session(event, "session", attachments=attachments)
+            answer = '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+            run.return_value = subprocess.CompletedProcess([], 0, answer, "")
+            worker.run_codex("read", event, session_id="session")
+            self.assertEqual(run.call_args.kwargs["input"].count(".png"), 6)
+            worker.run_codex("read", event, session_id="other")
+            self.assertNotIn(".png", run.call_args.kwargs["input"])
+
+    def test_20_mib_boundary_and_oversize_cleanup(self):
+        event = dict(message_type="file", message_id="om_doc", content="file_test")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("worker.CODEX_WORKDIR", tmp):
+            for extra in (0, 1):
+                def download(cmd, cwd, **kwargs):
+                    path = Path(cwd) / cmd[cmd.index("--output")+1]
+                    with path.open("wb") as out:
+                        out.truncate(20 * 1024**2 + extra)
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                with mock.patch("worker.subprocess.run", side_effect=download):
+                    attachments, errors = worker.download_message_resources(event)
+                self.assertEqual(bool(attachments), extra == 0)
+                self.assertEqual(bool(errors), extra == 1)
+            self.assertFalse((Path(tmp)/"lark-im-resources"/"om_doc"/"file_test").exists())
+
+    def test_thread_rejection_falls_back_once_and_not_on_transient_failure(self):
+        for code, calls in [(230071, 2), (999, 1)]:
+            failed = subprocess.CompletedProcess([], 1, "", json.dumps({"error": {"code": code}}))
+            with mock.patch("worker.subprocess.run", return_value=failed) as cli:
+                worker.reply_to_message("om_1", "ok", "request", in_thread=True)
+                self.assertEqual(cli.call_count, calls)
+                if calls == 2:
+                    self.assertNotIn("--reply-in-thread", cli.call_args.args[0])
 
     def test_working_reaction_is_removed_when_processing_raises(self):
         event = {

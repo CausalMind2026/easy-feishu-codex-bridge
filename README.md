@@ -13,19 +13,19 @@
   <img src="docs/assets/team-lead-cover.jpg" alt="在飞书发一条带截图的消息，服务器上的 Team Lead Agent 和队友接手处理" width="960">
 </p>
 
-在飞书里发任务、截图和日志，由你服务器上的 Codex CLI 执行。结果回到原消息，引用回复就能继续同一个任务。
+在飞书里发任务、截图和文档，由服务器上的 Codex CLI 执行。在原话题中补充材料或继续提问，另发一条普通消息就能开始新任务。
 
 ## 在飞书里排查一次启动故障
 
 1. **发任务。** 把启动日志发到群里，引用附件并 `@Team Lead`，发「找出第一条报错，告诉我从哪儿查起。」
-2. **接着做。** 引用 Team Lead 的回复，再问「能补一个复现这个问题的回归测试吗？」
-3. **切换任务。** 用 `新任务：检查另一台机器的部署日志` 开始新的会话。需要回到上一件事时，引用对应的旧回复。
+2. **接着做。** 在机器人回复的话题中问「能补一个复现这个问题的回归测试吗？」
+3. **切换任务。** 在话题外发起新任务。要继续旧任务，回到旧话题发消息。
 
-私聊和群聊都支持附件和续聊。群聊中，机器人只接收白名单成员明确 `@` 它的消息。
+私聊直接发消息。群聊首次需要 @ 机器人。在已经绑定的话题中，同一位白名单发送者可以免 @ 续聊，前提是飞书向应用投递了该消息。
 
 ## 快速开始
 
-准备一台使用 systemd 的 Linux 服务器、Python 3、`lark-cli`、`codex` 和你自己的飞书机器人应用。
+准备一台使用 systemd 的 Linux 服务器、Python 3.10+、`lark-cli`、`codex` 和你自己的飞书机器人应用。
 
 ```bash
 git clone https://github.com/CausalMind2026/easy-feishu-codex-bridge.git
@@ -63,13 +63,13 @@ lark-cli 回复原消息
 worker 默认接受：
 
 - `p2p` 私聊消息。
-- `group` 群聊中明确 `@机器人` 的消息；普通群消息会被忽略。
+- `group` 群聊中明确 @ 机器人的消息，以及已绑定话题中同一发送者的后续消息。
 - `ALLOWED_SENDER_IDS` 白名单中的发送者。
 - 文字、富文本，以及可下载的图片、文件、音频和视频资源。
 
 机器人自己的消息会被忽略，避免回复循环。消息使用飞书 `message_id` 去重，不依赖可能重复变化的 `event_id`。
 
-群聊中的任务结果、错误提示和审批通知都在原消息的话题里回复，私聊仍直接回复。群聊需要支持 `--reply-in-thread` 的 `lark-cli` 版本，可用 `lark-cli im +messages-reply --help` 检查。
+群聊和私聊的结果、错误提示和审批通知默认在话题中回复。用 `lark-cli im +messages-reply --help` 检查是否支持 `--reply-in-thread`。
 
 群聊事件需要在飞书开放平台完成以下配置：
 
@@ -77,7 +77,7 @@ worker 默认接受：
 2. 订阅 `im.message.receive_v1`。
 3. 发布应用版本并把机器人加入目标群。
 
-代码不会绕过飞书后台的权限、应用可用范围或群成员关系。
+仅开通 @ 消息权限时，每次群聊提问都需 @。免 @ 续聊需要应用具备相应的群消息读取权限（如 `im:message.group_msg`）、重新发布且收到包含 `thread_id` 的事件。请用 `ALLOWED_GROUP_IDS` 限制群范围。机器人不会主动抓取话题历史。
 
 ### 图片和文件
 
@@ -87,30 +87,16 @@ worker 默认接受：
 $CODEX_WORKDIR/lark-im-resources/<message_id>/
 ```
 
-- 图片通过 Codex CLI 的 `--image` 参数传入。以文件形式上传的 PNG、JPEG、WebP 截图也会按图片处理。
-- 文件保留本地路径。不超过 8 MiB 的 UTF-8 或带 BOM 的 UTF-16 文本文件还会直接提供原文摘录，每条消息合计最多 16000 个字符。长日志保留开头和结尾。
-- 群里也可以先上传截图或日志，再引用自己这条附件消息并 `@机器人` 提问。worker 会核对原消息的聊天和发送者，再下载附件。这需要 bot 对原消息具有读取权限。
-- 音频和视频按普通文件交给 Codex；能否转写或解析取决于服务器工具和文件格式。
-- 表情包、卡片附件、合并转发子消息，以及飞书不允许下载的保密/外部群资源仍不支持。
-- 附件目录默认保留 7 天。worker 启动时及每次处理新附件前，会删除最后修改时间超过保留期的消息资源目录。
+- 单文件上限 20 MiB。PNG、JPEG 和 WebP 通过 `--image` 传入，单轮直接附图上限为 32 张、合计 32 MiB。额外图片保留文件路径。同一话题可分次上传，续聊时会列出之前仍保留的附件。
+- 自动摘取 UTF-8 和带 BOM 的 UTF-16 文本、文字型 PDF 和 Office 文档的正文。每份最多 16,000 字符，每轮合计最多 64,000 字符。长文本保留首尾。扫描件不做 OCR。音视频保留为普通文件。
+- 每条请求正文中前四个不同的飞书文档链接（docx、wiki、docs）通过 `lark-cli docs +fetch --as bot` 读取，每份最多提供 16,000 字符。引用、附件和文档仅供参考。
+- 默认清理超过 7 天的附件。修改保留期请设置 `RESOURCE_RETENTION_DAYS`。
 
-### 续聊、引用追问和新任务
+### 话题、引用和新任务
 
-同一聊天、同一发送者在上一条任务成功后的 3600 秒内继续发消息时，worker 会运行：
+默认按聊天、发送者及飞书话题隔离 Codex 会话。机器人在话题中回复后，原发送者可以继续在该话题里提问。话题之外的普通消息独立建会话。引用自己的文字、图文或附件，或机器人给自己的回复，只带入该消息可读取的材料。群聊新任务仍需 @。
 
-```text
-codex exec resume <session_id>
-```
-
-普通消息每次成功完成后重新计时，超过空闲窗口会新建会话。引用自己的任务消息或机器人给你的结果时，worker 会续接这条引用对应的 Codex 会话。即使中间切换了任务或超过一小时，也可以这样追问。每个聊天的每位发送者保留最近 512 个原消息或回信 ID。映射以 `0600` 权限保存，重启后也可使用。
-
-例如，先让机器人检查任务 A，再发 `新任务：检查任务 B`。需要回到 A 时，引用 A 的回复并提问。群聊中仍需 `@机器人`。如果引用映射或 Codex 会话已经失效，机器人会提示你补充背景。
-
-- 私聊按“会话 + 发送者”隔离。
-- 群聊按“群 + 发送者”隔离，避免不同群成员共享 Codex 上下文。
-- 设置 `SESSION_WINDOW_SECONDS=0` 可关闭续接，让每条消息新建 session。
-
-每条飞书消息仍会启动一次 Codex CLI 进程；“同一 session”指续接 Codex 对话上下文，不是让一个 CLI 进程永久驻留。
+在话题里使用 `新任务：` 可以重新开始。每个聊天和发送者最多保留最近 512 条消息映射与 512 条话题映射，重启后可续接。设置 `SESSION_MODE=legacy` 可恢复按聊天和时间窗口续接、引用回到旧会话以及群里每次 @ 的旧行为。设置 `SESSION_WINDOW_SECONDS=0` 关闭续接。
 
 ### 沙箱外命令审批通知
 
@@ -128,7 +114,7 @@ worker 使用 `workspace-write` 沙箱和 `--approve-for-me` 自动审查。Code
 - 单次 Codex 执行默认最多 7200 秒（2 小时）。
 - 单条飞书回复默认最多 10000 个字符，超过部分会被截断。
 - `ping` 或 `/ping` 不调用 Codex，直接回复 `pong`。
-- 普通续聊遇到已失效的 Codex 会话时，worker 会清理该记录并尝试新建一次会话。引用追问遇到同样情况会提示用户重新发起任务。
+- 默认模式下遇到已失效的 Codex 会话，机器人会提示补充背景并重新发起任务。
 - `Typing` 表情只在任务处理期间存在；回复成功、失败或超时后都会尝试移除。移除失败只记录日志，不影响最终回复。
 
 ### 服务器工作范围
@@ -146,7 +132,7 @@ Codex 在服务器上以专用账号 `codex-server-agent` 运行。从源码直�
 - worker 是单进程、同步执行；一个任务运行时，后续消息需要等待。
 - 没有独立任务队列、优先级、进度查询或取消功能。
 - 没有语音自动转写流水线、卡片交互或主动群历史消息读取。
-- 私人文档和云盘等依赖个人身份的操作需要该服务器上的有效飞书 `user` 授权。
+- 飞书文档预读使用服务机器人的权限。访问失败时请检查链接和文档分享范围。
 - 如果文档单独授权给 bot，bot 可能拥有该资源的有限权限；这不等于拥有用户个人云盘权限。
 
 ## 配置
@@ -157,7 +143,9 @@ systemd 从服务器的 `/etc/codex-server-agent.env` 读取本机配置。将�
 |---|---:|---|
 | `CODEX_TIMEOUT_SECONDS` | `7200` | 单次 Codex 执行超时，单位秒 |
 | `MAX_REPLY_CHARS` | `10000` | 单条飞书回复最大字符数 |
-| `SESSION_WINDOW_SECONDS` | `3600` | 同一聊天/发送者续接 session 的空闲窗口 |
+| `SESSION_MODE` | `topic` | 按话题续接，设为 `legacy` 恢复旧版续聊 |
+| `SESSION_WINDOW_SECONDS` | `3600` | 旧模式的空闲窗口，设为 0 可关闭所有续接 |
+| `ALLOWED_GROUP_IDS` | 空 | 可选的群 ID 白名单，多个 ID 用逗号分隔 |
 | `ALLOWED_CHAT_TYPES` | `p2p,group` | 允许处理的聊天类型 |
 | `ALLOWED_SENDER_IDS` | 空 | 必填，只有名单内的发送者可以派工 |
 | `BOT_OPEN_ID` | 自动探测 | 用于验证群聊 mention 是否指向当前机器人 |
@@ -178,11 +166,15 @@ systemd 从服务器的 `/etc/codex-server-agent.env` 读取本机配置。将�
 
 以下命令从仓库根目录执行。程序安装到 `/opt/codex-server-agent`，服务账号的主目录是 `/var/lib/codex-server-agent`。升级旧实例时，先把原有白名单填入环境文件。要续用旧任务，请在环境文件中设置原 `CODEX_WORKDIR`，并确保运行账号能访问该目录和原 Codex 会话。沿用原账号时可通过 systemd 的 `User=` 覆盖项指定它。
 
+文档解析使用独立 Python 环境。Debian / Ubuntu 可安装 `python3-venv`、`antiword` 和 `catdoc`，后两项用于旧版 DOC 和 PPT。
+
 ```bash
 id codex-server-agent >/dev/null 2>&1 || sudo useradd --system --user-group \
   --create-home --home-dir /var/lib/codex-server-agent --shell /usr/sbin/nologin codex-server-agent
 sudo install -d -o root -g root -m 0755 /opt/codex-server-agent
-sudo install -o root -g root -m 0755 worker.py /opt/codex-server-agent/worker.py
+sudo install -o root -g root -m 0755 worker.py document_text.py /opt/codex-server-agent/
+sudo python3 -m venv /opt/codex-server-agent/.venv
+sudo /opt/codex-server-agent/.venv/bin/python -m pip install -r requirements-documents.txt
 sudo install -o root -g root -m 0644 codex-server-agent.service /etc/systemd/system/codex-server-agent.service
 sudo test -e /etc/codex-server-agent.env || sudo install -o root -g root -m 0600 .env.example /etc/codex-server-agent.env
 sudoedit /etc/codex-server-agent.env
@@ -202,12 +194,12 @@ systemctl status codex-server-agent.service
 journalctl -u codex-server-agent.service --no-pager -n 100
 ```
 
-部署后可在飞书中验证私聊、群聊 `@`、截图和文本日志，再切换到新任务并引用上一条结果追问，核对回复是否回到原任务。
+部署后验证私聊、群聊 @ 和同话题追问，再在话题外引用旧消息，核对是否开启独立会话。若免 @ 消息未送达，请检查飞书权限。
 
 ## 本地测试
 
 ```bash
-python3 -m unittest -v test_worker
+python3 -m unittest -v test_worker test_documents
 ```
 
 单元测试使用本地样本，无需登录飞书或 Codex。
@@ -221,7 +213,7 @@ lark-cli auth status --json --verify
 ```
 
 - `bot` 身份用于接收事件、添加表情、下载消息资源和回复。
-- `user` 身份用于访问用户自己的文档、云盘等个人资源。
+- 预读文档时使用 `--as bot`。机器人无权读取时不会自动借用个人身份。
 - 不要把飞书 App Secret、访问令牌、Codex 凭证或其他密钥写入仓库。
 - 必须保持严格的 `ALLOWED_SENDER_IDS` 白名单。
 - worker 使用 `codex exec --approve-for-me`，默认在 `workspace-write` 沙箱内运行；沙箱外命令仍由 Codex 自动审查。
